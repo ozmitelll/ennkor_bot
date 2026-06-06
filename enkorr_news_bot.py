@@ -34,26 +34,37 @@ class EnkorrNewsBot:
         self.message_thread_id = message_thread_id
         self.rss_url = "https://enkorr.ua/uk/rss/all.xml"
         self.posted_news_file = "posted_news.json"
-        self.posted_news_ids = self.load_posted_news()
+        self.posted_news_list, self.posted_news_ids = self.load_posted_news()
 
-    def load_posted_news(self) -> set:
-        """Завантажує список вже опублікованих новин"""
+    def load_posted_news(self) -> tuple:
+        """Завантажує список вже опублікованих новин, повертає (list, set)"""
         if os.path.exists(self.posted_news_file):
             try:
                 with open(self.posted_news_file, 'r', encoding='utf-8') as f:
-                    return set(json.load(f))
+                    data = json.load(f)
+                # Міграція: якщо збережені повні URL — конвертуємо в числові ID
+                normalized = [self.extract_news_id(item) for item in data]
+                ordered = list(dict.fromkeys(normalized))  # deduplicate, preserve order
+                return ordered, set(ordered)
             except Exception as e:
                 logger.error(f"Помилка завантаження posted_news: {e}")
-                return set()
-        return set()
+                return [], set()
+        return [], set()
 
     def save_posted_news(self):
         """Зберігає список опублікованих новин"""
         try:
             with open(self.posted_news_file, 'w', encoding='utf-8') as f:
-                json.dump(list(self.posted_news_ids), f, ensure_ascii=False, indent=2)
+                json.dump(self.posted_news_list, f, ensure_ascii=False, indent=2)
         except Exception as e:
             logger.error(f"Помилка збереження posted_news: {e}")
+
+    @staticmethod
+    def extract_news_id(url: str) -> str:
+        """Витягує числовий ID з URL, щоб уникнути повторних публікацій при зміні slug"""
+        import re
+        match = re.search(r'/(\d+)(?:/|$)', url)
+        return match.group(1) if match else url
 
     async def fetch_rss(self) -> Optional[str]:
         """Завантажує RSS feed"""
@@ -77,8 +88,8 @@ class EnkorrNewsBot:
             news_items = []
 
             for entry in feed.entries:
-                # Отримуємо GUID як унікальний ідентифікатор
-                news_id = entry.get('guid', entry.get('link', ''))
+                # Числовий ID з URL — стабільний навіть при зміні slug
+                news_id = self.extract_news_id(entry.get('guid', entry.get('link', '')))
 
                 # Пропускаємо вже опубліковані новини
                 if news_id in self.posted_news_ids:
@@ -187,19 +198,19 @@ class EnkorrNewsBot:
             success = await self.post_news(news)
             if success:
                 self.posted_news_ids.add(news['id'])
+                self.posted_news_list.append(news['id'])
                 posted_count += 1
                 # Затримка між публікаціями, щоб не спамити
                 await asyncio.sleep(2)
 
         # Зберігаємо список опублікованих новин
         if posted_count > 0:
+            # Обмежуємо розмір збережених ID (зберігаємо останні 1000 — найновіші)
+            if len(self.posted_news_list) > 1000:
+                self.posted_news_list = self.posted_news_list[-1000:]
+                self.posted_news_ids = set(self.posted_news_list)
             self.save_posted_news()
             logger.info(f"Успішно опубліковано {posted_count} новин")
-
-        # Обмежуємо розмір збережених ID (зберігаємо останні 1000)
-        if len(self.posted_news_ids) > 1000:
-            self.posted_news_ids = set(list(self.posted_news_ids)[-1000:])
-            self.save_posted_news()
 
     async def run(self, check_interval: int = 300):
         """
